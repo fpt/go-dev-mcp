@@ -13,6 +13,8 @@ make install  # Install to $GOPATH/bin/godevmcp
 ### Testing and Quality
 ```bash
 make test     # Run all unit tests with verbose output
+make test-prop  # Property-based tests (rapid) with more checks; RAPID_CHECKS=10000
+make fuzz     # Fuzz the dq selector API; FUZZTIME=30s
 make fmt      # Format code using gofumpt and golangci-lint
 make lint     # Run golangci-lint for code quality checks
 ```
@@ -54,6 +56,7 @@ The server registers multiple tools in `internal/mcptool/register.go`:
 - Unit tests are colocated with source files (e.g., `github_test.go`, `tree_test.go`)
 - Test MCP tools with `make test-mcp-tool`
 - Use testify for assertions and mocking
+- Property-based tests (`*_prop_test.go`, using `pgregory.net/rapid`) cover `pkg/dq` and `internal/contentsearch`: each property compares the code against a small oracle written from the documented semantics. Reproduce a failure with the printed `-rapid.seed`.
 
 ## VSCode Integration
 Add to your `settings.json`:

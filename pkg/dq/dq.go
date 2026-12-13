@@ -3,7 +3,7 @@ package dq
 
 import (
 	"fmt"
-	"path/filepath"
+	"slices"
 	"strings"
 
 	"golang.org/x/net/html"
@@ -24,13 +24,20 @@ import (
 // [^=]: match attribute prefix e.g. "a[href^=/3/library/]"
 // [$=]: match attribute suffix e.g. "a[href$=.html]"
 // #: match id e.g. "div#id"
-// .: match class e.g. "div.class"
-// >: match direct child e.g. ">span" (RecursiveNodeMatcher only)
+// .: match class e.g. "div.class"; "div.a.b" requires both classes
 //
-// RecursiveNodeMatcher extends the basic matching with:
-// - Multi-step patterns: "ul > li > ol > li" - matches nested sequences
-// - Recursive matching: can restart pattern after completion for deeply nested structures
-// - Sibling matching: continues to match additional siblings at each level
+// Each selector has an optional tag plus at most one qualifier. Id, class
+// and bare attribute-name patterns are globs (filepath.Match). Attribute
+// values may contain ',', '=' and operator characters, and may be quoted.
+// Malformed selectors (e.g. "div[" or "#") match nothing.
+//
+// RecursiveNodeMatcher matches chains of selectors with CSS combinators, such
+// as "ul > li > ol > li" or "div.main pre"; see its doc comment.
+//
+// Traverse semantics for NodeMatcher: a matcher fires on the first node
+// along each root-to-leaf path that matches it, after which it is replaced
+// by its sub-matchers for that node's subtree. Each matcher's handler is
+// called at most once per node, in document order.
 
 type Matcher interface {
 	Match(n *html.Node) bool
@@ -83,6 +90,10 @@ func Traverse(n *html.Node, ms []Matcher) {
 			var subMatchers []Matcher
 
 			for _, m := range ms {
+				if rm, ok := m.(*RecursiveNodeMatcher); ok {
+					subMatchers = mergeUniqueMatchers(subMatchers, rm.advance(c)...)
+					continue
+				}
 				if m.Match(c) {
 					m.Handler(c)
 
@@ -116,12 +127,14 @@ func mergeUniqueMatchers(ma []Matcher, mb ...Matcher) []Matcher {
 	return ma
 }
 
+// NewMatchFunc compiles a comma-separated selector list into a MatchFunc.
+// The pattern is parsed once; malformed selectors match nothing.
 func NewMatchFunc(pattern string) MatchFunc {
-	pats := strings.Split(pattern, ",")
+	sels := parseSelectorList(pattern)
 
 	return func(n *html.Node) bool {
-		for _, pat := range pats {
-			if matchSingle(n, strings.TrimSpace(pat)) {
+		for _, s := range sels {
+			if s.match(n) {
 				return true
 			}
 		}
@@ -129,121 +142,11 @@ func NewMatchFunc(pattern string) MatchFunc {
 	}
 }
 
-//nolint:nestif // TBD
-func matchSingle(n *html.Node, pattern string) bool {
-	if n.Type == html.ElementNode {
-		if strings.Contains(pattern, "[") {
-			ss := strings.SplitN(pattern, "[", 2)
-			element, attrExpr := ss[0], ss[1]
-			attrExpr = attrExpr[:len(attrExpr)-1] // strip trailing ']'
-			if (element == "" || n.Data == element) && matchAttrExpr(n, attrExpr) {
-				return true
-			}
-		} else if strings.Contains(pattern, "#") {
-			ss := strings.Split(pattern, "#")
-			element, id := ss[0], ss[1]
-			if (element == "" || n.Data == element) && hasID(n, id) {
-				return true
-			}
-		} else if strings.Contains(pattern, ".") {
-			ss := strings.Split(pattern, ".")
-			element, class := ss[0], ss[1]
-			if (element == "" || n.Data == element) && hasClass(n, class) {
-				return true
-			}
-		} else {
-			if n.Data == pattern {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func hasID(n *html.Node, pattern string) bool {
-	for _, attr := range n.Attr {
-		if attr.Key == "id" {
-			match, err := filepath.Match(pattern, attr.Val)
-			if err == nil && match {
-				return true
-			}
-			break
-		}
-	}
-	return false
-}
-
-func hasClass(n *html.Node, pattern string) bool {
-	for _, attr := range n.Attr {
-		if attr.Key == "class" {
-			classes := strings.Fields(attr.Val)
-			for _, class := range classes { // Changed 'for class := range classes' to 'for _, class := range classes'
-				match, err := filepath.Match(pattern, class)
-				if err == nil && match {
-					return true
-				}
-			}
-			break
-		}
-	}
-	return false
-}
-
-func hasAttr(n *html.Node, pattern string) bool {
-	for _, attr := range n.Attr {
-		match, err := filepath.Match(pattern, attr.Key)
-		if err == nil && match {
-			return true
-		}
-	}
-	return false
-}
-
-// matchAttrExpr handles attribute selectors including value matching.
-// Supported forms:
-//
-//	[attr]        — attribute exists
-//	[attr=val]    — exact value match
-//	[attr*=val]   — value contains substring
-//	[attr^=val]   — value starts with prefix
-//	[attr$=val]   — value ends with suffix
-func matchAttrExpr(n *html.Node, expr string) bool {
-	// Try value operators in order: *=, ^=, $=, =
-	for _, op := range []string{"*=", "^=", "$=", "="} {
-		idx := strings.Index(expr, op)
-		if idx < 0 {
-			continue
-		}
-		key := expr[:idx]
-		val := expr[idx+len(op):]
-		return matchAttrValue(n, key, op, val)
-	}
-	// No operator — existence check
-	return hasAttr(n, expr)
-}
-
-func matchAttrValue(n *html.Node, key, op, val string) bool {
-	for _, attr := range n.Attr {
-		if attr.Key != key {
-			continue
-		}
-		switch op {
-		case "=":
-			return attr.Val == val
-		case "*=":
-			return strings.Contains(attr.Val, val)
-		case "^=":
-			return strings.HasPrefix(attr.Val, val)
-		case "$=":
-			return strings.HasSuffix(attr.Val, val)
-		}
-	}
-	return false
-}
-
+// HasChild reports whether any direct child element matches the selector.
 func HasChild(n *html.Node, pattern string) bool {
+	matchFn := NewMatchFunc(pattern)
 	for c := n.FirstChild; c != nil; c = c.NextSibling {
-		if c.Type == html.ElementNode && matchSingle(c, pattern) {
+		if c.Type == html.ElementNode && matchFn(c) {
 			return true
 		}
 	}
@@ -352,137 +255,206 @@ func InnerTextWithFilter(n *html.Node, recurse bool, filter NodeFilter) string {
 	return strings.TrimSpace(text)
 }
 
+// RawInnerText returns the untrimmed text content of n, skipping headerlink
+// anchors (<a aria-label=...>). With recurse false only n's direct text
+// children are included.
 func RawInnerText(n *html.Node, recurse bool) string {
 	if n.Type == html.TextNode {
 		return n.Data
 	}
 
-	var text string
+	var text strings.Builder
 	for c := n.FirstChild; c != nil; c = c.NextSibling {
 		if c.Type == html.ElementNode && c.Data == "a" && hasAttr(c, "aria-label") {
 			continue
 		}
-
-		text += RawInnerText(c, recurse)
+		if !recurse && c.Type != html.TextNode {
+			continue
+		}
+		text.WriteString(RawInnerText(c, recurse))
 	}
-	return text
+	return text.String()
 }
 
-// RecursiveNodeMatcher handles recursive pattern matching for nested structures
-// like "ul > li > ol > li" where the pattern can repeat at different nesting levels
+// RecursiveNodeMatcher matches a chain of simple selectors joined by CSS
+// combinators: "A > B" requires B to be a direct child of A, and "A B"
+// allows B to be any descendant of A. The handler fires on a node that
+// matches the last step when its ancestors satisfy the earlier steps, as in
+// CSS. A leading ">" (e.g. "> li") anchors the first step to the direct
+// children of the node passed to Traverse. A malformed pattern (empty, or
+// with a dangling or doubled ">") matches nothing.
+//
+// When recursive is false the handler fires only on outermost matches: once
+// it has fired on a node, the chain is not searched again below that node
+// (only the child matchers are). When recursive is true every matching node
+// fires, including ones nested inside an earlier match.
+//
+// After each firing, the child matchers become active for that node's
+// subtree. Within one Traverse the handler fires at most once per node.
 type RecursiveNodeMatcher struct {
-	patterns    []string         // Sequence of patterns to match (e.g., ["ul", "li", "ol", "li"])
-	currentStep int              // Current step in the pattern sequence
-	handler     MatchHandlerFunc // Handler to call when pattern completes
-	recursive   bool             // Whether to restart pattern after completion
-	subMatchers []Matcher        // Additional sub-matchers to apply after pattern completion
-	isRoot      bool             // Whether this is the root matcher (for sibling matching)
+	spec *recursiveSpec
+	// For the node being visited, step j may match when:
+	//   child[j] is a child combinator and parentDone[j], or
+	//   child[j] is a descendant combinator and ancestorDone[j].
+	// parentDone[j]: the parent completed steps 0..j-1 (for j == 0: the
+	// parent is the Traverse root). ancestorDone[j]: some proper ancestor did.
+	parentDone   []bool
+	ancestorDone []bool
+}
+
+type recursiveSpec struct {
+	steps       []MatchFunc
+	child       []bool // child[j]: the combinator before step j is ">"
+	handler     MatchHandlerFunc
+	recursive   bool
+	subMatchers []Matcher
 }
 
 // NewRecursiveNodeMatcher creates a new recursive matcher
-// pattern: space-separated pattern like "ul > li > ol > li" or "ul li ol li"
+// pattern: CSS-style chain like "ul > li > ol > li" or "ul li ol li"
 // handler: function to call when the full pattern matches
-// recursive: if true, pattern restarts after completion for nested structures
-// children: additional matchers to apply after pattern completion
+// recursive: if true, nested matches inside an earlier match also fire
+// children: additional matchers to apply below each match
 func NewRecursiveNodeMatcher(
 	pattern string,
 	handler MatchHandlerFunc,
 	recursive bool,
 	children ...Matcher,
 ) *RecursiveNodeMatcher {
-	// Parse pattern - handle both ">" and space-separated formats
-	pattern = strings.ReplaceAll(pattern, ">", " ")
-	patterns := strings.Fields(pattern)
-
-	return &RecursiveNodeMatcher{
-		patterns:    patterns,
-		currentStep: 0,
+	spec := &recursiveSpec{
 		handler:     handler,
 		recursive:   recursive,
 		subMatchers: children,
-		isRoot:      true,
 	}
+	if sels, child, ok := parseChain(pattern); ok {
+		for _, sel := range sels {
+			spec.steps = append(spec.steps, NewMatchFunc(sel))
+		}
+		spec.child = child
+	}
+
+	n := len(spec.steps)
+	m := &RecursiveNodeMatcher{spec: spec, parentDone: make([]bool, n), ancestorDone: make([]bool, n)}
+	if n > 0 {
+		m.parentDone[0], m.ancestorDone[0] = true, true
+	}
+	return m
 }
 
+// parseChain splits a pattern into simple selectors and the combinator
+// before each one. Whitespace and '>' inside [...] belong to the selector.
+func parseChain(pattern string) (sels []string, child []bool, ok bool) {
+	var cur strings.Builder
+	depth := 0
+	pendingChild := false
+	flush := func() {
+		if cur.Len() > 0 {
+			sels = append(sels, cur.String())
+			child = append(child, pendingChild)
+			cur.Reset()
+			pendingChild = false
+		}
+	}
+	for i := 0; i < len(pattern); i++ {
+		ch := pattern[i]
+		switch {
+		case depth > 0:
+			if ch == ']' {
+				depth--
+			}
+			cur.WriteByte(ch)
+		case ch == '[':
+			depth++
+			cur.WriteByte(ch)
+		case ch == '>':
+			flush()
+			if pendingChild {
+				return nil, nil, false // "a > > b"
+			}
+			pendingChild = true
+		case ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r':
+			flush()
+		default:
+			cur.WriteByte(ch)
+		}
+	}
+	flush()
+	if pendingChild || len(sels) == 0 { // trailing ">" or empty
+		return nil, nil, false
+	}
+	return sels, child, true
+}
+
+// can reports whether step j may match the node being visited.
+func (m *RecursiveNodeMatcher) can(j int) bool {
+	if m.spec.child[j] {
+		return m.parentDone[j]
+	}
+	return m.ancestorDone[j]
+}
+
+// completes reports whether n matches the final step in the current state.
+func (m *RecursiveNodeMatcher) completes(n *html.Node) bool {
+	last := len(m.spec.steps) - 1
+	return last >= 0 && m.can(last) && m.spec.steps[last](n)
+}
+
+// Match reports whether n matches any step it is currently eligible for.
 func (m *RecursiveNodeMatcher) Match(n *html.Node) bool {
-	if m.currentStep >= len(m.patterns) {
-		return false
+	for j := range m.spec.steps {
+		if m.can(j) && m.spec.steps[j](n) {
+			return true
+		}
 	}
-
-	currentPattern := strings.TrimSpace(m.patterns[m.currentStep])
-	matcher := NewMatchFunc(currentPattern)
-	result := matcher(n)
-	return result
+	return false
 }
 
+// Handler calls the handler if n completes the chain.
 func (m *RecursiveNodeMatcher) Handler(n *html.Node) {
-	// If we've completed the pattern, call the handler
-	if m.currentStep+1 >= len(m.patterns) {
-		if m.handler != nil {
-			m.handler(n)
-		}
+	if m.completes(n) && m.spec.handler != nil {
+		m.spec.handler(n)
 	}
 }
 
+// SubMatchers returns the child matchers that become active below a match.
+// Traverse does not use it: the next state depends on the node, see advance.
 func (m *RecursiveNodeMatcher) SubMatchers() []Matcher {
-	var matchers []Matcher
+	return m.spec.subMatchers
+}
 
-	// If we haven't completed the pattern, continue with next step
-	if m.currentStep+1 < len(m.patterns) {
-		// Create a new matcher for the next step
-		nextMatcher := &RecursiveNodeMatcher{
-			patterns:    m.patterns,
-			currentStep: m.currentStep + 1,
-			handler:     m.handler,
-			recursive:   m.recursive,
-			subMatchers: m.subMatchers,
-			isRoot:      false, // Child matchers are not root
-		}
-		matchers = append(matchers, nextMatcher)
-
-		// If this is the root matcher, also include itself for sibling matching
-		if m.isRoot {
-			rootMatcher := &RecursiveNodeMatcher{
-				patterns:    m.patterns,
-				currentStep: 0,
-				handler:     m.handler,
-				recursive:   m.recursive,
-				subMatchers: m.subMatchers,
-				isRoot:      true,
-			}
-			matchers = append(matchers, rootMatcher)
-		}
-	} else {
-		// Pattern completed - add sub-matchers
-		matchers = append(matchers, m.subMatchers...)
-
-		// If recursive, restart the pattern
-		if m.recursive {
-			newMatcher := &RecursiveNodeMatcher{
-				patterns:    m.patterns,
-				currentStep: 0,
-				handler:     m.handler,
-				recursive:   m.recursive,
-				subMatchers: m.subMatchers,
-				isRoot:      false, // Recursive restarts are not root
-			}
-			matchers = append(matchers, newMatcher)
-		}
-
-		// If this is the root matcher, include itself for more sibling matching
-		// but only if we're not recursive (to avoid double matching)
-		if m.isRoot && !m.recursive {
-			rootMatcher := &RecursiveNodeMatcher{
-				patterns:    m.patterns,
-				currentStep: 0,
-				handler:     m.handler,
-				recursive:   m.recursive,
-				subMatchers: m.subMatchers,
-				isRoot:      true,
-			}
-			matchers = append(matchers, rootMatcher)
-		}
+// advance visits n and returns the matchers active for n's children.
+func (m *RecursiveNodeMatcher) advance(n *html.Node) []Matcher {
+	steps := len(m.spec.steps)
+	if steps == 0 {
+		return nil
 	}
 
-	return matchers
+	// done[j]: n completes steps 0..j.
+	parentDone := make([]bool, steps)
+	ancestorDone := make([]bool, steps)
+	ancestorDone[0] = m.ancestorDone[0] // step 0 under " " stays eligible everywhere
+	for j := range steps - 1 {
+		done := m.can(j) && m.spec.steps[j](n)
+		parentDone[j+1] = done
+		ancestorDone[j+1] = m.ancestorDone[j+1] || done
+	}
+	fired := m.completes(n)
+
+	next := m
+	if !slices.Equal(parentDone, m.parentDone) || !slices.Equal(ancestorDone, m.ancestorDone) {
+		next = &RecursiveNodeMatcher{spec: m.spec, parentDone: parentDone, ancestorDone: ancestorDone}
+	}
+
+	if !fired {
+		return []Matcher{next}
+	}
+
+	if m.spec.handler != nil {
+		m.spec.handler(n)
+	}
+	out := append([]Matcher(nil), m.spec.subMatchers...)
+	if m.spec.recursive {
+		out = append(out, next)
+	}
+	return out
 }

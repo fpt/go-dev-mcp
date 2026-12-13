@@ -2,40 +2,46 @@ package contentsearch
 
 import (
 	"bufio"
+	"errors"
 	"io"
 	"strings"
 
 	"github.com/fpt/go-dev-mcp/internal/model"
 )
 
+// SearchInContent returns the lines of reader that contain query, numbered
+// from 1, up to maxMatches. Lines end at "\n"; one trailing "\r" is removed.
+// truncated reports that more matches exist beyond maxMatches. Lines of any
+// length are supported.
 func SearchInContent(
 	reader io.Reader,
 	query string,
 	maxMatches int,
 ) ([]model.SearchMatch, bool, error) {
-	lineNo := 1
 	var matches []model.SearchMatch
-	truncated := false
+	br := bufio.NewReader(reader)
 
-	scanner := bufio.NewScanner(reader)
-	for scanner.Scan() {
-		line := scanner.Text()
-		if searchInLine(line, query) {
-			// Check if we've reached the maximum number of matches
-			if len(matches) >= maxMatches {
-				truncated = true
-				break
-			}
-			m := model.SearchMatch{LineNo: lineNo, Text: line}
-			matches = append(matches, m)
+	for lineNo := 1; ; lineNo++ {
+		line, err := br.ReadString('\n')
+		if err != nil && !errors.Is(err, io.EOF) {
+			return nil, false, err
 		}
-		lineNo++
-	}
-	if err := scanner.Err(); err != nil {
-		return nil, false, err
-	}
+		if line == "" && err != nil { // EOF with no pending line
+			return matches, false, nil
+		}
 
-	return matches, truncated, nil
+		line = strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r")
+		if searchInLine(line, query) {
+			if len(matches) >= maxMatches {
+				return matches, true, nil
+			}
+			matches = append(matches, model.SearchMatch{LineNo: lineNo, Text: line})
+		}
+
+		if err != nil { // EOF after a final unterminated line
+			return matches, false, nil
+		}
+	}
 }
 
 func searchInLine(line, query string) bool {
